@@ -1,0 +1,207 @@
+# Funding Arbitrage -- DEVELOPMENT stack.
+#
+# Differs from docker-compose.yml (production) in 2 ways:
+#   1. backend: bind-mount ./backend into /app + uvicorn --reload.
+#      Edits to backend/app/** re-trigger uvicorn via watchfiles.
+#      Run pytest against the same image via:
+#        docker compose -f docker-compose.dev.yml run --rm backend pytest tests/...
+#   2. frontend: Vite dev server (not nginx), bind-mounts src/ + configs.
+#      HMR via Vite native hot-reload; no rebuild needed.
+#
+# Both services still share the production `infra_global` network so they
+# can reach the same Postgres + Redis containers as the production stack.
+#
+# USAGE:
+#   # 1. (one-time per machine) Build a baseline image ONCE:
+#   docker compose -f docker-compose.dev.yml build
+#
+#   # 2. Bring up dev stack:
+#   docker compose -f docker-compose.dev.yml up
+#
+#   # 3. Apply schema migrations (one-time after first up):
+#   docker compose -f docker-compose.dev.yml run --rm backend alembic upgrade head
+#
+#   # 4. Run tests:
+#   docker compose -f docker-compose.dev.yml run --rm backend pytest tests/unit/
+#
+#   # 5. Tear down:
+#   docker compose -f docker-compose.dev.yml down
+#
+# WHY a SEPARATE file (not extending docker-compose.yml):
+#   - Profiles are awkward for sharing network + bind-mounts across two
+#     services with conflicting lifecycles (vite dev vs nginx static).
+#   - Operators may want to run prod AND dev on the same host without
+#     port-mapped collisions -- 5173 (vite) vs 5173 (nginx) would clash.
+#   - Keeping a separate dev file mirrors what real teams do, and lets
+#     us change dev defaults (reload, HMR, test runners) without ever
+#     touching the prod contract.
+
+networks:
+  shared:
+    name: ${NETWORK_NAME:-infra_global}
+    external: true
+
+services:
+  backend:
+    # Reuse the production image (deps + system libs) as a base so dev
+    # matches prod exactly. Bind-mount the source over /app so edits
+    # are immediately visible to uvicorn --reload.
+    image: funding-arbitrage-app:latest
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: arbitrage-backend-dev
+    restart: unless-stopped
+    networks:
+      - shared
+    env_file:
+      - ./backend/.env
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-arbitrage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arbitrage}
+      POSTGRES_DB: ${POSTGRES_DB:-arbitrage}
+      REDIS_HOST: ${REDIS_HOST:-redis-cache}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      PYTHONPATH: /app
+      # Dev convenience: hot-reload ON, log level DEBUG, app env = development.
+      APP_ENV: development
+      LOG_LEVEL: DEBUG
+      DRY_RUN: "true"
+      # Keep .pyc files out of the host tree -- uvicorn --reload does not
+      # need them and they pollute `git status` after edits.
+      PYTHONDONTWRITEBYTECODE: "1"
+    ports:
+      - "8000:8000"
+    # Bind-mount the entire backend tree over /app. Pyc files are
+    # suppressed via PYTHONDONTWRITEBYTECODE so we don't pollute the host.
+    volumes:
+      # Source code (includes app/, tests/, scripts/, alembic/).
+      # Mounting the whole backend/ is required for alembic to find the
+      # relative alembic.ini baked into the image at the same path.
+      - ./backend:/app
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "http://localhost:8000/health" ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    command:
+      - sh
+      - -c
+      - |
+        # Wait for infra (same as prod).
+        echo "Waiting for postgres at $$POSTGRES_HOST:$$POSTGRES_PORT..."
+        until python -c "import asyncio, asyncpg; asyncio.run(asyncpg.connect('postgresql://' + '$$POSTGRES_USER:$$POSTGRES_PASSWORD@$$POSTGRES_HOST:$$POSTGRES_PORT/$$POSTGRES_DB'))" 2>/dev/null; do sleep 2; done
+        echo "Waiting for redis at $$REDIS_HOST:$$REDIS_PORT..."
+        until python -c "import asyncio, redis.asyncio; asyncio.run(redis.asyncio.from_url('redis://$$REDIS_HOST:$$REDIS_PORT').ping())" 2>/dev/null; do sleep 2; done
+        # Apply migrations once on first startup (idempotent - alembic is a no-op if up-to-date).
+        echo "Running migrations..."
+        alembic upgrade head || echo "(migrations failed, will retry on next iteration)"
+        # uvicorn --reload watches /app/app for .py + .pyi changes via watchfiles.
+        # --reload-dir limits the watcher to the source tree to avoid noise on
+        # /app/.env or /app/alembic/versions when editing infra files.
+        # --reload-excludes keeps .pyc noise out of the watcher.
+        exec uvicorn app.main:app \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --reload \
+          --reload-dir /app/app \
+          --reload-include '*.py' \
+          --reload-exclude '*.pyc' \
+          --log-level info
+
+  frontend:
+    # Vite dev server. No nginx in dev. The bind-mounts let Vite see source
+    # changes immediately (HMR via SSE over the Vite WS upgrade).
+    image: node:22-alpine
+    container_name: arbitrage-frontend-dev
+    restart: unless-stopped
+    networks:
+      - shared
+    depends_on:
+      backend:
+        condition: service_healthy
+    working_dir: /app
+    # Install deps ONCE in a named volume so subsequent `up` is fast.
+    # We bind-mount the source AFTER npm install so node_modules stays
+    # consistent across dev sessions while source remains live-edited.
+    volumes:
+      - frontend_node_modules:/app/node_modules
+      - ./frontend/package.json:/app/package.json:ro
+      - ./frontend/package-lock.json:/app/package-lock.json:ro
+      - ./frontend/index.html:/app/index.html:ro
+      - ./frontend/vite.config.ts:/app/vite.config.ts:ro
+      - ./frontend/svelte.config.js:/app/svelte.config.js:ro
+      - ./frontend/tsconfig.json:/app/tsconfig.json:ro
+      - ./frontend/tailwind.config.js:/app/tailwind.config.js:ro
+      - ./frontend/postcss.config.js:/app/postcss.config.js:ro
+      - ./frontend/src:/app/src
+      - ./frontend/public:/app/public:ro
+      - ./frontend/tests:/app/tests:ro
+    environment:
+      # The Vite dev server runs in the container but listens on 0.0.0.0
+      # so the host can hit it via localhost:5173. /api + /ws are proxied
+      # to the backend container over the shared Docker network.
+      # We use `API_TARGET` (not VITE_API_TARGET) because the API URL is a
+      # runtime concern of the vite dev server proxy config, not something
+      # baked into the bundle at build time.
+      API_TARGET: http://backend:8000
+    ports:
+      - "5173:5173"
+    command:
+      - sh
+      - -c
+      - |
+        # Install deps if node_modules is empty (named volume may be fresh).
+        if [ ! -d node_modules ] || [ -z "$$(ls -A node_modules 2>/dev/null)" ]; then
+          echo "Installing npm deps (one-time, ~30s)..."
+          npm install --no-audit --no-fund
+        fi
+        # Vite dev server with HMR. --host 0.0.0.0 binds all interfaces so
+        # the host can connect; --watch polls; --strictPort exits if 5173 is taken
+        # rather than silently picking another port (which would surprise the user).
+        exec npm run dev -- --host 0.0.0.0 --port 5173 --strictPort
+
+          tri-scanner:
+    # Triangular scanner (Fase 8.5). Same image + envs as the funding
+    # scanner. The maintenance loop is enabled by passing --loop as the
+    # override command. DRY_RUN=true is enforced by .env.
+    image: funding-arbitrage-app:latest
+    networks:
+      - shared
+    env_file:
+      - ./backend/.env
+    environment:
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-arbitrage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arbitrage}
+      POSTGRES_DB: ${POSTGRES_DB:-arbitrage}
+      REDIS_HOST: ${REDIS_HOST:-redis-cache}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      PYTHONPATH: /app
+      TRI_SCANNER_LOOP: ${TRI_SCANNER_LOOP:-true}
+      TRIANGULAR_INTERVAL_SECONDS: ${TRIANGULAR_INTERVAL_SECONDS:-5}
+    volumes:
+      - ./backend:/app
+    profiles: [ "tri-scanner" ]
+    working_dir: /app
+    # Default: run forever (loop). One-shot is via:
+    # docker compose -f docker-compose.dev.yml run --rm tri-scanner --help
+    # (no --loop CLI arg means a single iteration).
+    command:
+      - sh
+      - -c
+      - |
+        if [ "$$TRI_SCANNER_LOOP" = "true" ]; then
+          exec python -m scripts.run_tri_scanner --loop
+        else
+          exec python -m scripts.run_tri_scanner
+        fi
+
+volumes:
+  # Persists node_modules across `down` so we don't reinstall on each start.
+  frontend_node_modules:
+    name: arbitraje-frontend-node-modules-dev

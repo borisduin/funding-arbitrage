@@ -1,0 +1,57 @@
+# Funding Arbitrage v1 -- Backend dependencies (Fase 0+1)
+# Python 3.11+
+
+# --- Web framework ---
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+python-multipart==0.0.20          # form data parsing
+websockets==13.1                  # WebSocket protocol (server + client)
+httpx==0.27.2                     # async HTTP client (replaces requests in async code)
+
+# --- Config / settings ---
+pydantic==2.10.4
+pydantic-settings==2.7.1
+python-dotenv==1.0.1
+click==8.1.8                       # CLI subcommands (rustjesty-style)
+pyyaml==6.0.2
+
+# --- Database (PostgreSQL async) ---
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+alembic==1.14.0
+psycopg2-binary==2.9.10           # sync driver for alembic migrations
+
+# --- Cache / pub-sub ---
+redis[hiredis]==5.2.1             # async client
+
+# --- Exchange connectors ---
+ccxt==4.4.50                       # 6+ exchanges via CryptoFundingArb. Pinned: 4.5.x does not add watchOrderBook for derivatives, so upgrade is not worth the risk of regressions.
+websockets==13.1                  # Hyperliquid native WS (rustjesty style)
+msgpack==1.1.0                    # Hyperliquid binary protocol
+hyperliquid-python-sdk==0.16.0    # HL native SDK (optional, falls back to ccxt)
+
+# --- Risk + execution ---
+numpy==1.26.4
+pandas==2.2.3
+
+# --- Logging / audit ---
+rich==13.9.4                      # pretty CLI output (CryptoFundingArb style)
+matplotlib==3.9.3                  # scanner opportunity charts (CryptoFundingArb style)
+structlog==24.4.0                 # structured JSON logs (BrokeBot style)
+
+# --- Security / secrets ---
+cryptography==44.0.0               # Fernet for API key vault
+
+# --- Observability (Fase 6.2) ---
+prometheus-client==0.21.1          # /metrics scrape endpoint + counters/gauges/histograms
+
+# --- Testing ---
+pytest==8.3.4
+pytest-asyncio==0.25.0
+pytest-cov==6.0.0
+aiosqlite==0.20.0                  # in-memory SQLite for async SQLAlchemy tests
+httpx==0.27.2                     # already listed, for TestClient
+
+# --- Code quality ---
+ruff==0.8.4
+mypy==1.13.0

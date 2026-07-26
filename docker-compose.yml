@@ -1,0 +1,88 @@
+# Funding Arbitrage v1 -- uses external infra_global services.
+#
+# Topology:
+#   - PostgreSQL  (server02, container `postgres`, port 5432) -- external, in infra_global
+#   - Redis       (server03, container `redis-cache`, port 6379) -- external, in infra_global
+#   - backend     (this stack, connects to infra_global)
+#   - scanner     (this stack, one-shot via `docker compose run --rm scanner`)
+#
+# Both backend and scanner use the SAME `infra_global` network so DNS
+# resolution (`postgres`, `redis-cache`) works as if the services were
+# local. To use a different network in production, override NETWORK_NAME.
+#
+# Usage:
+#   docker compose up -d --build
+#   docker compose exec backend alembic upgrade head
+#   curl http://localhost:8000/health
+#   docker compose run --rm scanner
+
+networks:
+  shared:
+    name: ${NETWORK_NAME:-infra_global}
+    external: true
+
+services:
+  backend:
+    # image: se usa tanto en backend como en scanner para asegurar que
+    # ambos servicios corren la MISMA imagen. Build con: docker compose build.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: funding-arbitrage-app:latest
+    container_name: arbitrage-backend
+    restart: unless-stopped
+    networks:
+      - shared
+    env_file:
+      - ./backend/.env
+    environment:
+      # Override localhost defaults to point at sibling containers in infra_global.
+      # .env can also set these; the explicit env here wins for the network endpoints.
+      POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
+      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_USER: ${POSTGRES_USER:-arbitrage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-arbitrage}
+      POSTGRES_DB: ${POSTGRES_DB:-arbitrage}
+      REDIS_HOST: ${REDIS_HOST:-redis-cache}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    command:
+      - sh
+      - -c
+      - |
+        echo "Waiting for postgres at $$POSTGRES_HOST:$$POSTGRES_PORT..."
+        until python -c "import asyncio, asyncpg; asyncio.run(asyncpg.connect('postgresql://' + '$$POSTGRES_USER:$$POSTGRES_PASSWORD@$$POSTGRES_HOST:$$POSTGRES_PORT/$$POSTGRES_DB'))" 2>/dev/null; do sleep 2; done
+        echo "Waiting for redis at $$REDIS_HOST:$$REDIS_PORT..."
+        until python -c "import asyncio, redis.asyncio; asyncio.run(redis.asyncio.from_url('redis://$$REDIS_HOST:$$REDIS_PORT').ping())" 2>/dev/null; do sleep 2; done
+        echo "Running migrations..."
+        alembic upgrade head
+        echo "Starting uvicorn..."
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  frontend:
+    # Svelte 4 + Vite SPA served by nginx. Reverse-proxies /api + /ws to the
+    # backend container over the shared `infra_global` Docker network.
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: arbitraje-frontend-app:latest
+    container_name: arbitrage-frontend
+    restart: unless-stopped
+    networks:
+      - shared
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

@@ -1,0 +1,25 @@
+# Ruff config for funding-arbitrage backend.
+# Phase 6.1: minimum viable lint. Tighten over time.
+
+target-version = "py311"
+line-length = 100
+extend-exclude = ["alembic/versions"]
+
+[lint]
+# E/W = pycodestyle errors/warnings
+# F = pyflakes (unused imports, undefined names)
+# I = isort (import order)
+# B = bugbear (likely bugs)
+# UP = pyupgrade (modern syntax)
+select = ["E", "W", "F", "I", "B", "UP"]
+
+# Pragmatic ignores to keep the existing codebase CI-green on day 1.
+ignore = [
+    "E501",   # line too long (lots of long URLs in tests; tighten per-file later)
+    "B008",   # do not perform function calls in argument defaults (FastAPI uses this everywhere)
+    "B904",   # raise from (would force many edits; do per-file)
+]
+
+[lint.per-file-ignores]
+# Tests can be a bit looser.
+"tests/*" = ["B", "UP"]
